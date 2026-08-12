@@ -40,8 +40,13 @@ pub struct GetAlertSummaryParams {
         description = "Restrict to one agent, by the name Wazuh knows it by (e.g. \"vm-java-docker-2\"). Omit to cover every agent."
     )]
     pub agent_name: Option<String>,
+    // Deliberately not described as a noise filter. Wazuh files "Successful
+    // sudo to ROOT executed." -- the record carrying the command someone ran --
+    // at level 3, alongside package installs and session open/close. Anything
+    // above 3 therefore hides operator actions, which is usually the reason to
+    // be looking at all.
     #[schemars(
-        description = "Keep only alerts at this rule level or above. Routine package and session noise sits at 3; raising this to 5 or 7 is the main way to cut it."
+        description = "Keep only alerts at this rule level or above. Use with care: executed commands and sudo escalations are recorded at level 3, so any value above 3 hides what an operator did. Prefer search_term to narrow, and leave this unset unless the window is genuinely unmanageable."
     )]
     pub min_level: Option<u32>,
     #[schemars(
@@ -63,17 +68,33 @@ impl AlertTools {
         Self { indexer_client }
     }
 
-    fn build_query(params: &GetAlertSummaryParams, limit: u32) -> Value {
+    /// The window and the host: the part of the query that says which slice of
+    /// history is being asked about, as opposed to which alerts within it.
+    fn scope_filters(params: &GetAlertSummaryParams) -> Vec<Value> {
         let mut filters = vec![json!({
             "range": { "timestamp": { "gte": params.time_from, "lte": params.time_to } }
         })];
-
         // agent.name is a keyword field, so a term match has to be exact -- which
         // is what is wanted here, since the caller got the name from find_hosts
         // or from another alert.
         if let Some(agent) = params.agent_name.as_deref().filter(|s| !s.trim().is_empty()) {
             filters.push(json!({ "term": { "agent.name": agent } }));
         }
+        filters
+    }
+
+    /// Whether the caller asked for anything beyond the window and the host.
+    fn is_narrowed(params: &GetAlertSummaryParams) -> bool {
+        params.min_level.is_some()
+            || params
+                .search_term
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    fn build_query(params: &GetAlertSummaryParams, limit: u32) -> Value {
+        let mut filters = Self::scope_filters(params);
+
         if let Some(level) = params.min_level {
             filters.push(json!({ "range": { "rule.level": { "gte": level } } }));
         }
@@ -95,6 +116,18 @@ impl AlertTools {
             "track_total_hits": true,
             "query": { "bool": { "filter": filters } },
             "sort": [{ "timestamp": { "order": "asc" } }]
+        })
+    }
+
+    /// How many alerts the window held before min_level and search_term were
+    /// applied. Without this a narrowed reply reads as a description of the
+    /// window: "1 alert matched" is true of the filtered set and false of the
+    /// hour, and the caller cannot tell which it was given.
+    fn build_scope_count_query(params: &GetAlertSummaryParams) -> Value {
+        json!({
+            "size": 0,
+            "track_total_hits": true,
+            "query": { "bool": { "filter": Self::scope_filters(params) } }
         })
     }
 
@@ -193,23 +226,62 @@ impl AlertTools {
             }
         };
 
-        let hits = response.get("hits");
-        let matched = hits
-            .and_then(|h| h.get("total"))
-            .and_then(|t| t.get("value"))
-            .and_then(|v| v.as_u64());
-        let documents = hits
+        let total_of = |value: &Value| {
+            value
+                .get("hits")
+                .and_then(|h| h.get("total"))
+                .and_then(|t| t.get("value"))
+                .and_then(|v| v.as_u64())
+        };
+
+        let matched = total_of(&response);
+        let documents = response
+            .get("hits")
             .and_then(|h| h.get("hits"))
             .and_then(|h| h.as_array())
             .cloned()
             .unwrap_or_default();
 
+        // Only worth a second round trip when the caller narrowed; otherwise
+        // the window total is the number already in hand.
+        let scope_total = if Self::is_narrowed(&params) {
+            match self
+                .indexer_client
+                .make_indexer_request(
+                    reqwest::Method::POST,
+                    ALERT_INDEX,
+                    Some(Self::build_scope_count_query(&params)),
+                )
+                .await
+            {
+                Ok(value) => total_of(&value),
+                // A failure here costs context, not correctness, so the answer
+                // still goes out -- but without claiming a total it never got.
+                Err(e) => {
+                    tracing::warn!("could not count the unfiltered window: {}", e);
+                    None
+                }
+            }
+        } else {
+            matched
+        };
+
+        let narrowing_note = match (scope_total, matched) {
+            (Some(scope), Some(shown)) if scope > shown => format!(
+                " The window held {} alert(s) before min_level/search_term narrowed it to {}; \
+                 note that executed commands and sudo escalations are level 3, so a min_level \
+                 above 3 removes them.",
+                scope, shown
+            ),
+            _ => String::new(),
+        };
+
         if documents.is_empty() {
             // Said with the window in it, because an unqualified "no alerts" is
             // the sentence most easily mistaken for "nothing happened".
             return Self::success_result(vec![Content::text(format!(
-                "No Wazuh alerts matched {} .. {}{}{}{}. The window was searched and held \
-                 nothing matching; this is not a statement about any other window.",
+                "No Wazuh alerts matched {} .. {}{}{}{}.{} The window was searched; this is \
+                 not a statement about any other window.",
                 params.time_from,
                 params.time_to,
                 params
@@ -226,6 +298,18 @@ impl AlertTools {
                     .as_deref()
                     .map(|t| format!(" matching \"{}\"", t))
                     .unwrap_or_default(),
+                // An empty answer is where the missing count does the most
+                // damage: without it, "no alerts" and "your filter removed
+                // them all" are the same sentence.
+                match scope_total {
+                    Some(scope) if scope > 0 => format!(
+                        " The window itself held {} alert(s); the filters removed all of them, \
+                         so this says nothing about whether the window was quiet. Executed \
+                         commands and sudo escalations are level 3.",
+                        scope
+                    ),
+                    _ => String::new(),
+                },
             ))]);
         }
 
@@ -234,8 +318,8 @@ impl AlertTools {
 
         let matched_text = match matched {
             Some(total) if total as usize > returned => format!(
-                "{} alerts matched {} .. {}; the {} earliest are below. Narrow the window, \
-                 raise min_level or add a search_term to see the rest.",
+                "{} alerts matched {} .. {}; the {} earliest are below. Raise the limit or \
+                 add a search_term to see the rest.",
                 total, params.time_from, params.time_to, returned
             ),
             Some(total) => format!(
@@ -247,7 +331,7 @@ impl AlertTools {
                 returned, params.time_from, params.time_to
             ),
         };
-        items.push(Content::text(matched_text));
+        items.push(Content::text(matched_text + &narrowing_note));
 
         for document in &documents {
             let source = document.get("_source").unwrap_or(document);
