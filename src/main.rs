@@ -98,15 +98,14 @@ async fn require_bearer(
 mod tools;
 use tools::agents::{AgentTools, GetAgentPortsParams, GetAgentProcessesParams, GetAgentsParams};
 use tools::alerts::{AlertTools, GetAlertSummaryParams};
-use tools::rules::{GetRulesSummaryParams, RuleTools};
-use tools::stats::{
-    GetClusterHealthParams, GetClusterNodesParams, GetLogCollectorStatsParams,
-    GetManagerErrorLogsParams, GetRemotedStatsParams, GetWeeklyStatsParams,
-    SearchManagerLogsParams, StatsTools,
-};
-use tools::vulnerabilities::{
-    GetCriticalVulnerabilitiesParams, GetVulnerabilitiesSummaryParams, VulnerabilityTools,
-};
+// Only the tool structs are still imported. Their parameter types went with the
+// router entries that were removed: rules, vulnerabilities and the manager's own
+// statistics describe Wazuh rather than the hosts it watches, and every tool
+// schema is re-sent on each turn of the agent loop. The implementations stay in
+// src/tools/ so restoring one is a router edit, not a trip back to upstream.
+use tools::rules::RuleTools;
+use tools::stats::StatsTools;
+use tools::vulnerabilities::VulnerabilityTools;
 
 #[derive(Parser, Debug)]
 #[command(name = "mcp-server-wazuh")]
@@ -129,8 +128,14 @@ struct Args {
 struct WazuhToolsServer {
     agent_tools: AgentTools,
     alert_tools: AlertTools,
+    // Still constructed and wired to their clients, though nothing in the
+    // router reaches them. Left in place so putting a tool back is only the
+    // #[tool] block below, with no client plumbing to redo.
+    #[allow(dead_code)]
     rule_tools: RuleTools,
+    #[allow(dead_code)]
     stats_tools: StatsTools,
+    #[allow(dead_code)]
     vulnerability_tools: VulnerabilityTools,
     tool_router: ToolRouter<Self>,
 }
@@ -219,7 +224,7 @@ impl WazuhToolsServer {
 impl WazuhToolsServer {
     #[tool(
         name = "get_wazuh_alert_summary",
-        description = "Search Wazuh security alerts in a time window. This is where an operator's own actions are recorded: Wazuh reads auditd and sudo on each agent host, so a command someone ran arrives as a record carrying the actor, the working directory and the command line itself -- not as a string to be found somewhere in a log. Requires time_from and time_to; narrow further with agent_name and search_term. Rule level is not a proxy for importance here: 'Successful sudo to ROOT executed.', which carries the command, is filed at level 3, so setting min_level above 3 hides operator actions and is rarely what you want. The reply reports how many alerts the window held before your filters, how many matched, and how many were returned, so a narrowed or truncated answer cannot be mistaken for a description of the window."
+        description = "Search Wazuh alerts in a time window. Each alert returns timestamp, agent, rule level and description, plus the executed command, working directory and user where the alert carries them. Requires time_from and time_to (ISO 8601); optional agent_name, min_level, search_term, limit. The reply states how many alerts the window held before filtering, how many matched, and how many were returned. Command execution and sudo escalation are recorded at rule level 3."
     )]
     async fn get_wazuh_alert_summary(
         &self,
@@ -229,45 +234,8 @@ impl WazuhToolsServer {
     }
 
     #[tool(
-        name = "get_wazuh_rules_summary",
-        description = "Retrieves a summary of Wazuh security rules. Returns formatted rule information including ID, level, description, and groups. Supports filtering by level, group, and filename."
-    )]
-    async fn get_wazuh_rules_summary(
-        &self,
-        Parameters(params): Parameters<GetRulesSummaryParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.rule_tools.get_wazuh_rules_summary(params).await
-    }
-
-    #[tool(
-        name = "get_wazuh_vulnerability_summary",
-        description = "Retrieves a summary of Wazuh vulnerability detections for a specific agent. Returns formatted vulnerability information including CVE ID, severity, detection time, and agent details. Supports filtering by severity level."
-    )]
-    async fn get_wazuh_vulnerability_summary(
-        &self,
-        Parameters(params): Parameters<GetVulnerabilitiesSummaryParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.vulnerability_tools
-            .get_wazuh_vulnerability_summary(params)
-            .await
-    }
-
-    #[tool(
-        name = "get_wazuh_critical_vulnerabilities",
-        description = "Retrieves critical vulnerabilities for a specific Wazuh agent. Returns formatted vulnerability information including CVE ID, title, description, CVSS scores, and detection details. Only shows vulnerabilities with 'Critical' severity level."
-    )]
-    async fn get_wazuh_critical_vulnerabilities(
-        &self,
-        Parameters(params): Parameters<GetCriticalVulnerabilitiesParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.vulnerability_tools
-            .get_wazuh_critical_vulnerabilities(params)
-            .await
-    }
-
-    #[tool(
         name = "get_wazuh_agents",
-        description = "Retrieves a list of Wazuh agents with their current status and details. Returns formatted agent information including ID, name, IP, status, OS details, and last activity. Supports filtering by status, name, IP, group, OS platform, and version."
+        description = "List the hosts Wazuh has an agent on: id, name, IP, connection status, OS and last activity. Optional filters: status, name, ip, group, os_platform, version, limit. Omitting status returns every agent, including disconnected ones."
     )]
     async fn get_wazuh_agents(
         &self,
@@ -278,7 +246,7 @@ impl WazuhToolsServer {
 
     #[tool(
         name = "get_wazuh_agent_processes",
-        description = "Retrieves a list of running processes for a specific Wazuh agent. Returns formatted process information including PID, name, state, user, and command. Supports filtering by process name/command."
+        description = "List the processes running on an agent host: PID, name, state, PPID, user and command. Requires agent_id; optional search (matches name or command) and limit. Reports the host at the time of the call; there is no time parameter."
     )]
     async fn get_wazuh_agent_processes(
         &self,
@@ -288,74 +256,8 @@ impl WazuhToolsServer {
     }
 
     #[tool(
-        name = "get_wazuh_cluster_health",
-        description = "Checks the health of the Wazuh cluster. Returns whether the cluster is enabled, running, and if nodes are connected."
-    )]
-    async fn get_wazuh_cluster_health(
-        &self,
-        Parameters(params): Parameters<GetClusterHealthParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.stats_tools.get_wazuh_cluster_health(params).await
-    }
-
-    #[tool(
-        name = "get_wazuh_cluster_nodes",
-        description = "Retrieves a list of nodes in the Wazuh cluster. Returns formatted node information including name, type, version, IP, and status. Supports filtering by limit, offset, and node type."
-    )]
-    async fn get_wazuh_cluster_nodes(
-        &self,
-        Parameters(params): Parameters<GetClusterNodesParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.stats_tools.get_wazuh_cluster_nodes(params).await
-    }
-
-    #[tool(
-        name = "search_wazuh_manager_logs",
-        description = "Searches Wazuh manager logs. Returns formatted log entries including timestamp, tag, level, and description. Supports filtering by limit, offset, level, tag, and a search term."
-    )]
-    async fn search_wazuh_manager_logs(
-        &self,
-        Parameters(params): Parameters<SearchManagerLogsParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.stats_tools.search_wazuh_manager_logs(params).await
-    }
-
-    #[tool(
-        name = "get_wazuh_manager_error_logs",
-        description = "Retrieves Wazuh manager error logs. Returns formatted log entries including timestamp, tag, level (error), and description."
-    )]
-    async fn get_wazuh_manager_error_logs(
-        &self,
-        Parameters(params): Parameters<GetManagerErrorLogsParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.stats_tools.get_wazuh_manager_error_logs(params).await
-    }
-
-    #[tool(
-        name = "get_wazuh_log_collector_stats",
-        description = "Retrieves log collector statistics for a specific Wazuh agent. Returns information about events processed, dropped, bytes, and target log files."
-    )]
-    async fn get_wazuh_log_collector_stats(
-        &self,
-        Parameters(params): Parameters<GetLogCollectorStatsParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.stats_tools.get_wazuh_log_collector_stats(params).await
-    }
-
-    #[tool(
-        name = "get_wazuh_remoted_stats",
-        description = "Retrieves statistics from the Wazuh remoted daemon. Returns information about queue size, TCP sessions, event counts, and message traffic."
-    )]
-    async fn get_wazuh_remoted_stats(
-        &self,
-        Parameters(params): Parameters<GetRemotedStatsParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.stats_tools.get_wazuh_remoted_stats(params).await
-    }
-
-    #[tool(
         name = "get_wazuh_agent_ports",
-        description = "Retrieves a list of open network ports for a specific Wazuh agent. Returns formatted port information including local/remote IP and port, protocol, state, and associated process/PID. Supports filtering by protocol and state."
+        description = "List the network ports open on an agent host: local and remote address, protocol, state and owning process with its PID. Requires agent_id, protocol and state; optional limit. Reports the host at the time of the call; there is no time parameter."
     )]
     async fn get_wazuh_agent_ports(
         &self,
@@ -364,16 +266,6 @@ impl WazuhToolsServer {
         self.agent_tools.get_wazuh_agent_ports(params).await
     }
 
-    #[tool(
-        name = "get_wazuh_weekly_stats",
-        description = "Retrieves weekly statistics from the Wazuh manager. Returns a JSON object detailing various metrics aggregated over the past week."
-    )]
-    async fn get_wazuh_weekly_stats(
-        &self,
-        Parameters(params): Parameters<GetWeeklyStatsParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.stats_tools.get_wazuh_weekly_stats(params).await
-    }
 }
 
 #[tool_handler]

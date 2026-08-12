@@ -5,8 +5,18 @@
 
 pub mod agents;
 pub mod alerts;
+
+// Kept but no longer routed. These describe Wazuh itself -- its rules, its
+// cluster, its own daemon logs and statistics -- rather than the hosts it
+// watches, and a tool schema is re-sent on every turn of the agent loop, so
+// they were dropped from the router in main.rs. The code stays because
+// restoring one should be a router edit rather than a trip back upstream;
+// allowing dead_code here keeps that decision from burying a real warning.
+#[allow(dead_code)]
 pub mod rules;
+#[allow(dead_code)]
 pub mod stats;
+#[allow(dead_code)]
 pub mod vulnerabilities;
 
 use rmcp::model::{CallToolResult, Content};
@@ -37,6 +47,8 @@ pub trait ToolModule {
 
 pub struct ToolUtils;
 
+// Its only remaining caller left with the unrouted stats tools.
+#[allow(dead_code)]
 impl ToolUtils {
     pub fn format_agent_id(agent_id_str: &str) -> Result<String, String> {
         // Attempt to parse as a number first

@@ -40,17 +40,15 @@ pub struct GetAlertSummaryParams {
         description = "Restrict to one agent, by the name Wazuh knows it by (e.g. \"vm-java-docker-2\"). Omit to cover every agent."
     )]
     pub agent_name: Option<String>,
-    // Deliberately not described as a noise filter. Wazuh files "Successful
-    // sudo to ROOT executed." -- the record carrying the command someone ran --
-    // at level 3, alongside package installs and session open/close. Anything
-    // above 3 therefore hides operator actions, which is usually the reason to
-    // be looking at all.
+    // The level fact is stated rather than turned into advice: Wazuh files
+    // "Successful sudo to ROOT executed." at 3, next to package installs, so a
+    // caller reading "3 is noise" would filter out the commands.
     #[schemars(
-        description = "Keep only alerts at this rule level or above. Use with care: executed commands and sudo escalations are recorded at level 3, so any value above 3 hides what an operator did. Prefer search_term to narrow, and leave this unset unless the window is genuinely unmanageable."
+        description = "Keep only alerts at this rule level or above. Command execution and sudo escalation are level 3."
     )]
     pub min_level: Option<u32>,
     #[schemars(
-        description = "Substring to look for in the executed command and the raw log line (e.g. \"docker\"). Omit to cover every alert in the window."
+        description = "Substring matched against the executed command, the raw log line and the rule description."
     )]
     pub search_term: Option<String>,
     #[schemars(description = "Maximum number of alerts to return (default: 100)")]
