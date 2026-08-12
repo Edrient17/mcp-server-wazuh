@@ -17,10 +17,14 @@ use wazuh_client::{AgentsClient, Port as WazuhPort, VulnerabilityClient};
 pub struct GetAgentsParams {
     #[schemars(description = "Maximum number of agents to retrieve (default: 300)")]
     pub limit: Option<u32>,
+    // Optional, unlike upstream. A caller that must name a status before it can
+    // count agents has to guess, and the natural guess is "active" -- which
+    // hides exactly the disconnected agent an investigation is looking for.
     #[schemars(
-        description = "Agent status filter (active, disconnected, pending, never_connected)"
+        description = "Agent status filter (active, disconnected, pending, never_connected). \
+                       Omit to cover every status."
     )]
-    pub status: String,
+    pub status: Option<String>,
     #[schemars(description = "Agent name to search for (optional)")]
     pub name: Option<String>,
     #[schemars(description = "Agent IP address to filter by (optional)")]
@@ -102,7 +106,7 @@ impl AgentTools {
                 None, // select
                 None, // sort
                 None, // search
-                Some(&params.status),
+                params.status.as_deref(),
                 None, // query
                 None, // older_than
                 params.os_platform.as_deref(),
@@ -127,7 +131,7 @@ impl AgentTools {
                     );
                     return Self::not_found_result(&format!(
                         "Wazuh agents matching the specified criteria (status: {})",
-                        &params.status
+                        params.status.as_deref().unwrap_or("any")
                     ));
                 }
 

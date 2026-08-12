@@ -17,8 +17,11 @@ pub struct SearchManagerLogsParams {
     pub limit: Option<u32>,
     #[schemars(description = "Number of log entries to skip (default: 0)")]
     pub offset: Option<u32>,
-    #[schemars(description = "Log level to filter by (e.g., \"error\", \"warning\", \"info\")")]
-    pub level: String,
+    // Optional, unlike upstream: without this a free-text search cannot span
+    // levels, so finding a term means already knowing what severity logged it.
+    #[schemars(description = "Log level to filter by (e.g., \"error\", \"warning\", \"info\"). \
+                              Omit to search every level.")]
+    pub level: Option<String>,
     #[schemars(description = "Log tag to filter by (e.g., \"wazuh-modulesd\") (optional)")]
     pub tag: Option<String>,
     #[schemars(description = "Search term to filter log descriptions (optional)")]
@@ -105,7 +108,7 @@ impl StatsTools {
             .get_manager_logs(
                 Some(limit),
                 Some(offset),
-                Some(&params.level),
+                params.level.as_deref(),
                 params.tag.as_deref(),
                 params.search_term.as_deref(),
             )
