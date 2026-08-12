@@ -60,6 +60,41 @@ use std::sync::Arc;
 
 use wazuh_client::WazuhClientFactory;
 
+/// Reject anything without the expected bearer token before it reaches the
+/// tool router. Compared byte-by-byte over the whole length so a wrong token
+/// costs the same time whatever its first character is.
+#[cfg(feature = "http")]
+async fn require_bearer(
+    expected: String,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let presented = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+
+    let ok = presented.len() == expected.len()
+        && presented
+            .as_bytes()
+            .iter()
+            .zip(expected.as_bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
+
+    if ok {
+        next.run(req).await
+    } else {
+        tracing::warn!("rejected a request with a missing or wrong bearer token");
+        (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+    }
+}
+
 mod tools;
 use tools::agents::{AgentTools, GetAgentPortsParams, GetAgentProcessesParams, GetAgentsParams};
 use tools::alerts::{AlertTools, GetAlertSummaryParams};
@@ -389,6 +424,20 @@ async fn main() -> anyhow::Result<()> {
         "http" => {
             use axum::Router;
 
+            // Upstream serves /mcp with no middleware at all, so anything that
+            // can reach the port reads the SIEM. Refuse to start rather than
+            // come up unauthenticated: a server that is quietly open looks
+            // exactly like one that is working.
+            let expected_token = env::var("WAZUH_MCP_AUTH_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "WAZUH_MCP_AUTH_TOKEN must be set for http transport. \
+                         Generate one with: openssl rand -hex 32"
+                    )
+                })?;
+
             tracing::info!("Starting HTTP server on {}:{}", args.host, args.port);
             let addr = format!("{}:{}", args.host, args.port);
 
@@ -398,7 +447,11 @@ async fn main() -> anyhow::Result<()> {
                 StreamableHttpServerConfig::default(),
             );
 
-            let router = Router::new().nest_service("/mcp", service);
+            let router = Router::new()
+                .nest_service("/mcp", service)
+                .layer(axum::middleware::from_fn(move |req, next| {
+                    require_bearer(expected_token.clone(), req, next)
+                }));
             let tcp_listener = tokio::net::TcpListener::bind(&addr).await?;
 
             tracing::info!("Listening on http://{}/mcp", addr);
