@@ -219,7 +219,7 @@ impl WazuhToolsServer {
 impl WazuhToolsServer {
     #[tool(
         name = "get_wazuh_alert_summary",
-        description = "Retrieves a summary of Wazuh security alerts. Returns formatted alert information including ID, timestamp, and description."
+        description = "Search Wazuh security alerts in a time window. This is where an operator's own actions are recorded: Wazuh reads auditd and sudo on each agent host, so a command someone ran arrives as a record carrying the actor, the working directory and the command line itself -- not as a string to be found somewhere in a log. Requires time_from and time_to. Narrow further with agent_name, min_level and search_term; level 3 and below is routine package and session activity. The reply says how many alerts matched the window against how many were returned, so a truncated answer says so rather than reading as the whole story, and an empty one names the window it searched."
     )]
     async fn get_wazuh_alert_summary(
         &self,

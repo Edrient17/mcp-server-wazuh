@@ -1,21 +1,54 @@
 //! Wazuh Indexer alert tools
-//! 
+//!
 //! This module contains tools for retrieving and analyzing Wazuh security alerts
 //! from the Wazuh Indexer.
 
+use super::ToolModule;
 use rmcp::{
-    ErrorData as McpError,
     model::{CallToolResult, Content},
-    tool,
+    tool, ErrorData as McpError,
 };
+use serde_json::{json, Value};
 use std::sync::Arc;
 use wazuh_client::WazuhIndexerClient;
-use super::ToolModule;
 
-/// Parameters for getting alert summary
+/// The pattern the indexer stores Wazuh alerts under. Matches what the client's
+/// own `get_alerts` targets, so both reach the same documents.
+///
+/// The leading slash is load-bearing: `make_indexer_request` builds the URL as
+/// `format!("{}{}", base_url, endpoint)` with no separator, so without it the
+/// port runs straight into the index name and reqwest fails at the builder.
+const ALERT_INDEX: &str = "/wazuh-alerts*/_search";
+
+/// Long `full_log` lines are usually a stack trace or a wall of syslog. Enough
+/// to identify the event, not enough to crowd out the rest of the reply.
+const MAX_FULL_LOG_CHARS: usize = 400;
+
+/// Parameters for searching alerts
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct GetAlertSummaryParams {
-    #[schemars(description = "Maximum number of alerts to retrieve (default: 300)")]
+    // Required, because the version of this tool that took only a limit could
+    // answer nothing but "the most recent N", and read as though it had
+    // answered "what happened". An investigation is always about a window.
+    #[schemars(
+        description = "Start of the window, ISO 8601 (e.g. \"2026-08-12T14:00:00+09:00\"). Required."
+    )]
+    pub time_from: String,
+    #[schemars(description = "End of the window, ISO 8601. Required.")]
+    pub time_to: String,
+    #[schemars(
+        description = "Restrict to one agent, by the name Wazuh knows it by (e.g. \"vm-java-docker-2\"). Omit to cover every agent."
+    )]
+    pub agent_name: Option<String>,
+    #[schemars(
+        description = "Keep only alerts at this rule level or above. Routine package and session noise sits at 3; raising this to 5 or 7 is the main way to cut it."
+    )]
+    pub min_level: Option<u32>,
+    #[schemars(
+        description = "Substring to look for in the executed command and the raw log line (e.g. \"docker\"). Omit to cover every alert in the window."
+    )]
+    pub search_term: Option<String>,
+    #[schemars(description = "Maximum number of alerts to return (default: 100)")]
     pub limit: Option<u32>,
 }
 
@@ -30,112 +63,205 @@ impl AlertTools {
         Self { indexer_client }
     }
 
+    fn build_query(params: &GetAlertSummaryParams, limit: u32) -> Value {
+        let mut filters = vec![json!({
+            "range": { "timestamp": { "gte": params.time_from, "lte": params.time_to } }
+        })];
+
+        // agent.name is a keyword field, so a term match has to be exact -- which
+        // is what is wanted here, since the caller got the name from find_hosts
+        // or from another alert.
+        if let Some(agent) = params.agent_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            filters.push(json!({ "term": { "agent.name": agent } }));
+        }
+        if let Some(level) = params.min_level {
+            filters.push(json!({ "range": { "rule.level": { "gte": level } } }));
+        }
+        if let Some(term) = params.search_term.as_deref().filter(|s| !s.trim().is_empty()) {
+            // data.command carries the command on its own; full_log carries the
+            // whole syslog line. Either may hold the term, and rule.description
+            // names the kind of event, so all three are searched.
+            filters.push(json!({
+                "query_string": {
+                    "query": format!("*{}*", term.replace('\\', "\\\\").replace('"', "\\\"")),
+                    "fields": ["data.command", "full_log", "rule.description"],
+                    "analyze_wildcard": true
+                }
+            }));
+        }
+
+        json!({
+            "size": limit,
+            "track_total_hits": true,
+            "query": { "bool": { "filter": filters } },
+            "sort": [{ "timestamp": { "order": "asc" } }]
+        })
+    }
+
+    fn format_alert(source: &Value, fallback_id: Option<&str>) -> String {
+        let get = |path: &[&str]| -> Option<&str> {
+            let mut node = source;
+            for key in path {
+                node = node.get(key)?;
+            }
+            node.as_str()
+        };
+
+        let id = get(&["id"]).or(fallback_id).unwrap_or("Unknown ID");
+        let timestamp = get(&["timestamp"]).unwrap_or("Unknown time");
+        let agent = get(&["agent", "name"]).unwrap_or("Unknown agent");
+        let level = source
+            .get("rule")
+            .and_then(|r| r.get("level"))
+            .and_then(|l| l.as_u64())
+            .unwrap_or(0);
+        let description = get(&["rule", "description"]).unwrap_or("No description available");
+
+        let mut text = format!(
+            "Alert ID: {}\nTime: {}\nAgent: {}\nLevel: {}\nDescription: {}",
+            id, timestamp, agent, level, description
+        );
+
+        // The command is the whole reason this tool is worth calling for an
+        // operator action: the rule description says someone escalated to root,
+        // and this says what they then ran.
+        let command = get(&["data", "command"]);
+        if let Some(command) = command {
+            text.push_str(&format!("\nCommand: {}", command));
+        }
+        if let Some(pwd) = get(&["data", "pwd"]) {
+            text.push_str(&format!("\nWorking directory: {}", pwd));
+        }
+        if let Some(user) = get(&["data", "srcuser"]).or_else(|| get(&["data", "dstuser"])) {
+            text.push_str(&format!("\nUser: {}", user));
+        }
+        if let Some(src_ip) = get(&["data", "srcip"]).or_else(|| get(&["data", "src_ip"])) {
+            text.push_str(&format!("\nSource IP: {}", src_ip));
+        }
+        if let Some(dst_ip) = get(&["data", "dstip"]).or_else(|| get(&["data", "dst_ip"])) {
+            text.push_str(&format!("\nDestination IP: {}", dst_ip));
+        }
+
+        // Only when the decoder did not pull a command out: for a sudo alert the
+        // raw line repeats what data.command already said, and for everything
+        // else it is the only place the detail lives.
+        if command.is_none() {
+            if let Some(full_log) = get(&["full_log"]).map(str::trim).filter(|s| !s.is_empty()) {
+                if full_log.chars().count() > MAX_FULL_LOG_CHARS {
+                    let cut: String = full_log.chars().take(MAX_FULL_LOG_CHARS).collect();
+                    text.push_str(&format!("\nRaw log (truncated): {}", cut));
+                } else {
+                    text.push_str(&format!("\nRaw log: {}", full_log));
+                }
+            }
+        }
+
+        text
+    }
+
     #[tool(
         name = "get_wazuh_alert_summary",
-        description = "Retrieves a summary of Wazuh security alerts. Returns formatted alert information including ID, timestamp, and description."
+        description = "Search Wazuh security alerts in a time window. This is where an operator's own actions are recorded: Wazuh reads auditd and sudo on each agent host, so a command someone ran arrives as a record carrying the actor, the working directory and the command line itself -- not as a string to be found in a log. Narrow with agent_name, min_level and search_term. Levels 3 and below are routine package and session activity. The reply reports how many alerts matched the window against how many were returned, so a truncated answer says so rather than reading as the whole story."
     )]
     pub async fn get_wazuh_alert_summary(
         &self,
         params: GetAlertSummaryParams,
     ) -> Result<CallToolResult, McpError> {
-        let limit = params.limit.unwrap_or(300);
-        
-        tracing::info!(limit = %limit, "Retrieving Wazuh alert summary");
+        let limit = params.limit.unwrap_or(100);
 
-        match self.indexer_client.get_alerts(Some(limit)).await {
-            Ok(raw_alerts) => {
-                if raw_alerts.is_empty() {
-                    tracing::info!("No Wazuh alerts found to process. Returning standard message.");
-                    return Self::not_found_result("Wazuh alerts");
-                }
+        tracing::info!(
+            time_from = %params.time_from,
+            time_to = %params.time_to,
+            agent_name = ?params.agent_name,
+            min_level = ?params.min_level,
+            search_term = ?params.search_term,
+            limit = %limit,
+            "Searching Wazuh alerts"
+        );
 
-                let num_alerts_to_process = raw_alerts.len();
-                let mcp_content_items: Vec<Content> = raw_alerts
-                    .into_iter()
-                    .map(|alert_value| {
-                        let source = alert_value.get("_source").unwrap_or(&alert_value);
-
-                        let id = source.get("id")
-                            .and_then(|v| v.as_str())
-                            .or_else(|| alert_value.get("_id").and_then(|v| v.as_str()))
-                            .unwrap_or("Unknown ID");
-
-                        let description = source.get("rule")
-                            .and_then(|r| r.get("description"))
-                            .and_then(|d| d.as_str())
-                            .unwrap_or("No description available");
-
-                        let timestamp = source.get("timestamp")
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("Unknown time");
-
-                        let agent_name = source.get("agent")
-                            .and_then(|a| a.get("name"))
-                            .and_then(|n| n.as_str())
-                            .unwrap_or("Unknown agent");
-
-                        let rule_level = source.get("rule")
-                            .and_then(|r| r.get("level"))
-                            .and_then(|l| l.as_u64())
-                            .unwrap_or(0);
-
-                        // Extract source IP from data.srcip (common for SSH, network alerts)
-                        let src_ip = source.get("data")
-                            .and_then(|d| d.get("srcip"))
-                            .and_then(|ip| ip.as_str())
-                            .or_else(|| source.get("data")
-                                .and_then(|d| d.get("src_ip"))
-                                .and_then(|ip| ip.as_str()))
-                            .unwrap_or("");
-
-                        // Extract destination IP if available
-                        let dst_ip = source.get("data")
-                            .and_then(|d| d.get("dstip"))
-                            .and_then(|ip| ip.as_str())
-                            .or_else(|| source.get("data")
-                                .and_then(|d| d.get("dst_ip"))
-                                .and_then(|ip| ip.as_str()))
-                            .unwrap_or("");
-
-                        // Extract source user if available
-                        let src_user = source.get("data")
-                            .and_then(|d| d.get("srcuser"))
-                            .and_then(|u| u.as_str())
-                            .or_else(|| source.get("data")
-                                .and_then(|d| d.get("dstuser"))
-                                .and_then(|u| u.as_str()))
-                            .unwrap_or("");
-
-                        // Build formatted text with optional fields
-                        let mut formatted_text = format!(
-                            "Alert ID: {}\nTime: {}\nAgent: {}\nLevel: {}\nDescription: {}",
-                            id, timestamp, agent_name, rule_level, description
-                        );
-
-                        if !src_ip.is_empty() {
-                            formatted_text.push_str(&format!("\nSource IP: {}", src_ip));
-                        }
-                        if !dst_ip.is_empty() {
-                            formatted_text.push_str(&format!("\nDestination IP: {}", dst_ip));
-                        }
-                        if !src_user.is_empty() {
-                            formatted_text.push_str(&format!("\nUser: {}", src_user));
-                        }
-                        Content::text(formatted_text)
-                    })
-                    .collect();
-
-                tracing::info!("Successfully processed {} alerts into {} MCP content items", num_alerts_to_process, mcp_content_items.len());
-                Self::success_result(mcp_content_items)
-            }
+        let body = Self::build_query(&params, limit);
+        let response = match self
+            .indexer_client
+            .make_indexer_request(reqwest::Method::POST, ALERT_INDEX, Some(body))
+            .await
+        {
+            Ok(value) => value,
             Err(e) => {
                 let err_msg = Self::format_error("Indexer", "retrieving alerts", &e);
                 tracing::error!("{}", err_msg);
-                Self::error_result(err_msg)
+                return Self::error_result(err_msg);
             }
+        };
+
+        let hits = response.get("hits");
+        let matched = hits
+            .and_then(|h| h.get("total"))
+            .and_then(|t| t.get("value"))
+            .and_then(|v| v.as_u64());
+        let documents = hits
+            .and_then(|h| h.get("hits"))
+            .and_then(|h| h.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        if documents.is_empty() {
+            // Said with the window in it, because an unqualified "no alerts" is
+            // the sentence most easily mistaken for "nothing happened".
+            return Self::success_result(vec![Content::text(format!(
+                "No Wazuh alerts matched {} .. {}{}{}{}. The window was searched and held \
+                 nothing matching; this is not a statement about any other window.",
+                params.time_from,
+                params.time_to,
+                params
+                    .agent_name
+                    .as_deref()
+                    .map(|a| format!(" for agent {}", a))
+                    .unwrap_or_default(),
+                params
+                    .min_level
+                    .map(|l| format!(" at level >= {}", l))
+                    .unwrap_or_default(),
+                params
+                    .search_term
+                    .as_deref()
+                    .map(|t| format!(" matching \"{}\"", t))
+                    .unwrap_or_default(),
+            ))]);
         }
+
+        let returned = documents.len();
+        let mut items: Vec<Content> = Vec::with_capacity(returned + 1);
+
+        let matched_text = match matched {
+            Some(total) if total as usize > returned => format!(
+                "{} alerts matched {} .. {}; the {} earliest are below. Narrow the window, \
+                 raise min_level or add a search_term to see the rest.",
+                total, params.time_from, params.time_to, returned
+            ),
+            Some(total) => format!(
+                "{} alert(s) matched {} .. {}; all are below.",
+                total, params.time_from, params.time_to
+            ),
+            None => format!(
+                "{} alert(s) returned for {} .. {}; the indexer did not report a total.",
+                returned, params.time_from, params.time_to
+            ),
+        };
+        items.push(Content::text(matched_text));
+
+        for document in &documents {
+            let source = document.get("_source").unwrap_or(document);
+            let fallback_id = document.get("_id").and_then(|v| v.as_str());
+            items.push(Content::text(Self::format_alert(source, fallback_id)));
+        }
+
+        tracing::info!(
+            matched = ?matched,
+            returned = %returned,
+            "Successfully processed alerts into MCP content items"
+        );
+        Self::success_result(items)
     }
 }
 
 impl ToolModule for AlertTools {}
-
