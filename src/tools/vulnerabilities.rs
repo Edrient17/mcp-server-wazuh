@@ -17,7 +17,10 @@ use super::ToolModule;
 pub struct GetVulnerabilitiesSummaryParams {
     #[schemars(description = "Maximum number of vulnerabilities to retrieve (default: 10000)")]
     pub limit: Option<u32>,
-    #[schemars(description = "Agent ID to filter vulnerabilities by (required, e.g., \"0\", \"1\", \"001\")")]
+    #[schemars(
+        description = "Required Wazuh agent ID containing one to three decimal digits.",
+        regex(pattern = r"^\d{1,3}$")
+    )]
     pub agent_id: String,
     #[schemars(description = "Severity level to filter by (Low, Medium, High, Critical) (optional)")]
     pub severity: Option<String>,
@@ -27,7 +30,10 @@ pub struct GetVulnerabilitiesSummaryParams {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct GetCriticalVulnerabilitiesParams {
-    #[schemars(description = "Agent ID to get critical vulnerabilities for (required, e.g., \"0\", \"1\", \"001\")")]
+    #[schemars(
+        description = "Required Wazuh agent ID containing one to three decimal digits.",
+        regex(pattern = r"^\d{1,3}$")
+    )]
     pub agent_id: String,
     #[schemars(description = "Maximum number of vulnerabilities to retrieve (default: 300)")]
     pub limit: Option<u32>,

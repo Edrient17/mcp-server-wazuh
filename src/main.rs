@@ -257,7 +257,7 @@ impl WazuhToolsServer {
 
     #[tool(
         name = "get_wazuh_agent_ports",
-        description = "List the network ports open on an agent host: local and remote address, protocol, state and owning process with its PID. Requires agent_id, protocol and state; optional limit. Reports the host at the time of the call; there is no time parameter."
+        description = "List network ports on an agent host with local and remote address, protocol, state, owning process and PID. Requires agent_id plus protocol and state values allowed by the input schema; limit is optional. Reports current state and accepts no time parameter."
     )]
     async fn get_wazuh_agent_ports(
         &self,

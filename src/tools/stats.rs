@@ -19,10 +19,9 @@ pub struct SearchManagerLogsParams {
     pub offset: Option<u32>,
     // Optional, unlike upstream: without this a free-text search cannot span
     // levels, so finding a term means already knowing what severity logged it.
-    #[schemars(description = "Log level to filter by (e.g., \"error\", \"warning\", \"info\"). \
-                              Omit to search every level.")]
+    #[schemars(description = "Log level filter. Omit to search every level.")]
     pub level: Option<String>,
-    #[schemars(description = "Log tag to filter by (e.g., \"wazuh-modulesd\") (optional)")]
+    #[schemars(description = "Log tag filter (optional)")]
     pub tag: Option<String>,
     #[schemars(description = "Search term to filter log descriptions (optional)")]
     pub search_term: Option<String>,
@@ -37,7 +36,8 @@ pub struct GetManagerErrorLogsParams {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct GetLogCollectorStatsParams {
     #[schemars(
-        description = "Agent ID to get log collector stats for (required, e.g., \"0\", \"1\", \"001\")"
+        description = "Required Wazuh agent ID containing one to three decimal digits.",
+        regex(pattern = r"^\d{1,3}$")
     )]
     pub agent_id: String,
 }
@@ -65,7 +65,7 @@ pub struct GetClusterNodesParams {
     pub limit: Option<u32>,
     #[schemars(description = "Number of nodes to skip (offset) (optional, default: 0)")]
     pub offset: Option<u32>,
-    #[schemars(description = "Filter by node type (e.g., 'master', 'worker') (optional)")]
+    #[schemars(description = "Node type filter (optional)")]
     pub node_type: Option<String>,
 }
 

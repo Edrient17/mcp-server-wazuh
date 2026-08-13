@@ -40,7 +40,8 @@ pub struct GetAgentsParams {
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub struct GetAgentProcessesParams {
     #[schemars(
-        description = "Agent ID to get processes for (required, e.g., \"0\", \"1\", \"001\")"
+        description = "Required Wazuh agent ID containing one to three decimal digits.",
+        regex(pattern = r"^\d{1,3}$")
     )]
     pub agent_id: String,
     #[schemars(description = "Maximum number of processes to retrieve (default: 300)")]
@@ -49,18 +50,54 @@ pub struct GetAgentProcessesParams {
     pub search: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(inline)]
+pub enum PortProtocol {
+    Tcp,
+    Udp,
+}
+
+impl PortProtocol {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(inline)]
+pub enum PortState {
+    #[serde(rename = "LISTENING")]
+    Listening,
+    #[serde(rename = "ESTABLISHED")]
+    Established,
+}
+
+impl PortState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Listening => "LISTENING",
+            Self::Established => "ESTABLISHED",
+        }
+    }
+}
+
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub struct GetAgentPortsParams {
     #[schemars(
-        description = "Agent ID to get network ports for (required, e.g., \"001\", \"002\", \"003\")"
+        description = "Required Wazuh agent ID containing one to three decimal digits.",
+        regex(pattern = r"^\d{1,3}$")
     )]
     pub agent_id: String,
     #[schemars(description = "Maximum number of ports to retrieve (default: 300)")]
     pub limit: Option<u32>,
-    #[schemars(description = "Protocol to filter by (e.g., \"tcp\", \"udp\")")]
-    pub protocol: String,
-    #[schemars(description = "State to filter by (e.g., \"LISTENING\", \"ESTABLISHED\")")]
-    pub state: String,
+    #[schemars(description = "Required network protocol filter.")]
+    pub protocol: PortProtocol,
+    #[schemars(description = "Required network connection state filter.")]
+    pub state: PortState,
 }
 
 #[derive(Clone)]
@@ -411,64 +448,38 @@ impl AgentTools {
         tracing::info!(
             agent_id = %agent_id,
             limit = %limit,
-            protocol = ?params.protocol,
-            state = ?params.state,
+            protocol = params.protocol.as_str(),
+            state = params.state.as_str(),
             "Retrieving Wazuh agent network ports"
         );
 
         let mut vulnerability_client = self.vulnerability_client.lock().await;
 
-        // Note: The wazuh_client::VulnerabilityClient::get_agent_ports provided in the prompt
-        // only supports filtering by protocol. If state filtering is needed, the client would need an update.
-        // For now, we pass params.protocol and ignore params.state for the API call,
-        // but we can filter by state client-side if necessary, or acknowledge this limitation.
-        // The current wazuh-client `get_agent_ports` does not support state filtering directly in its parameters.
-        // We will filter client-side for now if `params.state` is provided.
+        // wazuh-client filters protocol server-side but not state, so state is
+        // matched exactly after the response arrives.
         match vulnerability_client
             .get_agent_ports(
                 &agent_id,
                 Some(limit * 2), // Fetch more to allow for client-side state filtering
                 Some(offset),
-                Some(&params.protocol),
+                Some(params.protocol.as_str()),
             )
             .await
         {
             Ok(mut ports) => {
-                let requested_state_is_listening =
-                    params.state.trim().eq_ignore_ascii_case("listening");
+                let requested_state = params.state.as_str();
 
                 ports.retain(|port| {
                     tracing::debug!(
-                        "Pre-filter port: {:?} (State: {:?}), requested_state_is_listening: {}",
+                        "Pre-filter port: {:?} (State: {:?}), requested_state: {}",
                         port.inode, // Using inode for a concise port identifier in log
                         port.state,
-                        requested_state_is_listening
+                        requested_state
                     );
-                    let result = match port.state.as_ref().map(|s| s.trim()) {
-                        Some(actual_port_state_str) => {
-                            // Port has a state string
-                            if actual_port_state_str.is_empty() {
-                                // Filter out ports where state is present but an empty string
-                                false
-                            } else if requested_state_is_listening {
-                                // User requested "listening": keep only if actual state is "listening"
-                                actual_port_state_str.eq_ignore_ascii_case("listening")
-                            } else {
-                                // User requested non-"listening": keep if actual state is not "listening"
-                                !actual_port_state_str.eq_ignore_ascii_case("listening")
-                            }
-                        }
-                        None => {
-                            // Port has no state (port.state is None)
-                            if requested_state_is_listening {
-                                // If user wants "listening" ports, a port with no state is not a match.
-                                false
-                            } else {
-                                // If user wants non-"listening" ports, a port with no state is a match.
-                                true
-                            }
-                        }
-                    };
+                    let result = port
+                        .state
+                        .as_deref()
+                        .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(requested_state));
 
                     tracing::debug!(
                         "Post-filter decision for port: {:?}, Keep: {}",

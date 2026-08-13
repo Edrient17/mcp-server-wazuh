@@ -31,14 +31,16 @@ pub struct GetAlertSummaryParams {
     // answer nothing but "the most recent N", and read as though it had
     // answered "what happened". An investigation is always about a window.
     #[schemars(
-        description = "Start of the window, ISO 8601 (e.g. \"2026-08-12T14:00:00+09:00\"). Required."
+        description = "Required ISO 8601 date-time at the start of the window.",
+        extend("format" = "date-time")
     )]
     pub time_from: String,
-    #[schemars(description = "End of the window, ISO 8601. Required.")]
-    pub time_to: String,
     #[schemars(
-        description = "Restrict to one agent, by the name Wazuh knows it by (e.g. \"vm-java-docker-2\"). Omit to cover every agent."
+        description = "Required ISO 8601 date-time at the end of the window.",
+        extend("format" = "date-time")
     )]
+    pub time_to: String,
+    #[schemars(description = "Exact Wazuh agent name. Omit to cover every agent.")]
     pub agent_name: Option<String>,
     #[schemars(
         description = "Substring matched against the executed command, the raw log line and the rule description."
