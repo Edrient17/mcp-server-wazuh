@@ -40,13 +40,6 @@ pub struct GetAlertSummaryParams {
         description = "Restrict to one agent, by the name Wazuh knows it by (e.g. \"vm-java-docker-2\"). Omit to cover every agent."
     )]
     pub agent_name: Option<String>,
-    // The level fact is stated rather than turned into advice: Wazuh files
-    // "Successful sudo to ROOT executed." at 3, next to package installs, so a
-    // caller reading "3 is noise" would filter out the commands.
-    #[schemars(
-        description = "Keep only alerts at this rule level or above. Command execution and sudo escalation are level 3."
-    )]
-    pub min_level: Option<u32>,
     #[schemars(
         description = "Substring matched against the executed command, the raw log line and the rule description."
     )]
@@ -83,19 +76,15 @@ impl AlertTools {
 
     /// Whether the caller asked for anything beyond the window and the host.
     fn is_narrowed(params: &GetAlertSummaryParams) -> bool {
-        params.min_level.is_some()
-            || params
-                .search_term
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
+        params
+            .search_term
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
     }
 
     fn build_query(params: &GetAlertSummaryParams, limit: u32) -> Value {
         let mut filters = Self::scope_filters(params);
 
-        if let Some(level) = params.min_level {
-            filters.push(json!({ "range": { "rule.level": { "gte": level } } }));
-        }
         if let Some(term) = params.search_term.as_deref().filter(|s| !s.trim().is_empty()) {
             // data.command carries the command on its own; full_log carries the
             // whole syslog line. Either may hold the term, and rule.description
@@ -117,10 +106,10 @@ impl AlertTools {
         })
     }
 
-    /// How many alerts the window held before min_level and search_term were
-    /// applied. Without this a narrowed reply reads as a description of the
-    /// window: "1 alert matched" is true of the filtered set and false of the
-    /// hour, and the caller cannot tell which it was given.
+    /// How many alerts the window held before search_term was applied. Without
+    /// this a narrowed reply reads as a description of the window: "1 alert
+    /// matched" is true of the filtered set and false of the hour, and the
+    /// caller cannot tell which it was given.
     fn build_scope_count_query(params: &GetAlertSummaryParams) -> Value {
         json!({
             "size": 0,
@@ -192,7 +181,7 @@ impl AlertTools {
 
     #[tool(
         name = "get_wazuh_alert_summary",
-        description = "Search Wazuh security alerts in a time window. This is where an operator's own actions are recorded: Wazuh reads auditd and sudo on each agent host, so a command someone ran arrives as a record carrying the actor, the working directory and the command line itself -- not as a string to be found in a log. Narrow with agent_name, min_level and search_term. Levels 3 and below are routine package and session activity. The reply reports how many alerts matched the window against how many were returned, so a truncated answer says so rather than reading as the whole story."
+        description = "Search Wazuh alerts in a time window. Each alert returns timestamp, agent, rule level and description, plus the executed command, working directory and user where the alert carries them. Narrow with agent_name and search_term. The reply reports how many alerts the window held before filtering, how many matched, and how many were returned."
     )]
     pub async fn get_wazuh_alert_summary(
         &self,
@@ -204,7 +193,6 @@ impl AlertTools {
             time_from = %params.time_from,
             time_to = %params.time_to,
             agent_name = ?params.agent_name,
-            min_level = ?params.min_level,
             search_term = ?params.search_term,
             limit = %limit,
             "Searching Wazuh alerts"
@@ -266,9 +254,7 @@ impl AlertTools {
 
         let narrowing_note = match (scope_total, matched) {
             (Some(scope), Some(shown)) if scope > shown => format!(
-                " The window held {} alert(s) before min_level/search_term narrowed it to {}; \
-                 note that executed commands and sudo escalations are level 3, so a min_level \
-                 above 3 removes them.",
+                " The window held {} alert(s) before search_term narrowed it to {}.",
                 scope, shown
             ),
             _ => String::new(),
@@ -278,7 +264,7 @@ impl AlertTools {
             // Said with the window in it, because an unqualified "no alerts" is
             // the sentence most easily mistaken for "nothing happened".
             return Self::success_result(vec![Content::text(format!(
-                "No Wazuh alerts matched {} .. {}{}{}{}.{} The window was searched; this is \
+                "No Wazuh alerts matched {} .. {}{}{}.{} The window was searched; this is \
                  not a statement about any other window.",
                 params.time_from,
                 params.time_to,
@@ -286,10 +272,6 @@ impl AlertTools {
                     .agent_name
                     .as_deref()
                     .map(|a| format!(" for agent {}", a))
-                    .unwrap_or_default(),
-                params
-                    .min_level
-                    .map(|l| format!(" at level >= {}", l))
                     .unwrap_or_default(),
                 params
                     .search_term
@@ -301,9 +283,8 @@ impl AlertTools {
                 // them all" are the same sentence.
                 match scope_total {
                     Some(scope) if scope > 0 => format!(
-                        " The window itself held {} alert(s); the filters removed all of them, \
-                         so this says nothing about whether the window was quiet. Executed \
-                         commands and sudo escalations are level 3.",
+                        " The window itself held {} alert(s); the search_term removed all of \
+                         them, so this says nothing about whether the window was quiet.",
                         scope
                     ),
                     _ => String::new(),

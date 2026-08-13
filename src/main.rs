@@ -224,7 +224,7 @@ impl WazuhToolsServer {
 impl WazuhToolsServer {
     #[tool(
         name = "get_wazuh_alert_summary",
-        description = "Search Wazuh alerts in a time window. Each alert returns timestamp, agent, rule level and description, plus the executed command, working directory and user where the alert carries them. Requires time_from and time_to (ISO 8601); optional agent_name, min_level, search_term, limit. The reply states how many alerts the window held before filtering, how many matched, and how many were returned. Command execution and sudo escalation are recorded at rule level 3."
+        description = "Search Wazuh alerts in a time window. Each alert returns timestamp, agent, rule level and description, plus the executed command, working directory and user where the alert carries them. Requires time_from and time_to (ISO 8601); optional agent_name, search_term, limit. The reply states how many alerts the window held before filtering, how many matched, and how many were returned."
     )]
     async fn get_wazuh_alert_summary(
         &self,
