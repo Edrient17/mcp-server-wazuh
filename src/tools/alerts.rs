@@ -120,6 +120,35 @@ impl AlertTools {
         })
     }
 
+    /// One alert as fields, for a caller that reads rather than renders.
+    fn alert_record(source: &serde_json::Value, fallback_id: Option<&str>) -> serde_json::Value {
+        let get = |path: &[&str]| -> Option<String> {
+            let mut node = source;
+            for key in path {
+                node = node.get(key)?;
+            }
+            node.as_str().map(str::to_string)
+        };
+        serde_json::json!({
+            "id": get(&["id"]).or_else(|| fallback_id.map(str::to_string)),
+            "timestamp": get(&["timestamp"]),
+            "agent": get(&["agent", "name"]),
+            "rule_level": source
+                .get("rule")
+                .and_then(|rule| rule.get("level"))
+                .and_then(serde_json::Value::as_u64),
+            "rule_description": get(&["rule", "description"]),
+            // The sudo decoder splits an execution into these three. They are
+            // why this server is attached at all: an actor question is answered
+            // by the command, its directory and who ran it.
+            "command": get(&["data", "command"]),
+            "working_directory": get(&["data", "pwd"]),
+            "user": get(&["data", "srcuser"]).or_else(|| get(&["data", "dstuser"])),
+            "source_ip": get(&["data", "srcip"]).or_else(|| get(&["data", "src_ip"])),
+            "destination_ip": get(&["data", "dstip"]).or_else(|| get(&["data", "dst_ip"])),
+        })
+    }
+
     fn format_alert(source: &Value, fallback_id: Option<&str>) -> String {
         let get = |path: &[&str]| -> Option<&str> {
             let mut node = source;
@@ -265,7 +294,7 @@ impl AlertTools {
         if documents.is_empty() {
             // Said with the window in it, because an unqualified "no alerts" is
             // the sentence most easily mistaken for "nothing happened".
-            return Self::success_result(vec![Content::text(format!(
+            let summary = format!(
                 "No Wazuh alerts matched {} .. {}{}{}.{} The window was searched; this is \
                  not a statement about any other window.",
                 params.time_from,
@@ -291,7 +320,20 @@ impl AlertTools {
                     ),
                     _ => String::new(),
                 },
-            ))]);
+            );
+            return Self::structured_result(
+                serde_json::json!({
+                    "alerts": [],
+                    "returned": 0,
+                    // What the window held before search_term narrowed it.
+                    // "Quiet window" and "your filter removed everything"
+                    // are told apart here and nowhere else.
+                    "matched": matched,
+                    "window_total": scope_total,
+                    "partial": false,
+                }),
+                summary,
+            );
         }
 
         let returned = documents.len();
@@ -325,7 +367,30 @@ impl AlertTools {
             returned = %returned,
             "Successfully processed alerts into MCP content items"
         );
-        Self::success_result(items)
+        let records: Vec<serde_json::Value> = documents
+            .iter()
+            .map(|document| {
+                let source = document.get("_source").unwrap_or(document);
+                Self::alert_record(source, document.get("_id").and_then(|v| v.as_str()))
+            })
+            .collect();
+        let prose = items
+            .iter()
+            .filter_map(|item| item.as_text().map(|text| text.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Self::structured_result(
+            serde_json::json!({
+                "alerts": records,
+                "returned": returned,
+                "matched": matched,
+                "window_total": scope_total,
+                // True when more matched than came back, so the count is a
+                // floor rather than the answer.
+                "partial": matched.map(|m| m as usize > returned).unwrap_or(false),
+            }),
+            prose,
+        )
     }
 }
 
