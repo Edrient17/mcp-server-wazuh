@@ -2,6 +2,13 @@
 name = "mcp-server-wazuh"
 version = "0.3.0"
 edition = "2021"
+# The binary ships to Ubuntu 22.04 and must link against glibc 2.31, which
+# fixes the builder at rust:1.86-slim-bullseye. Naming that here lets the
+# MSRV-aware resolver pick dependency versions that compile with it -- without
+# it, a transitive crate raising its own MSRV breaks the build with no change
+# on our side, which is exactly what icu_* did.
+rust-version = "1.86"
+resolver = "3"
 description = "Wazuh SIEM MCP Server"
 authors = ["Gianluca Brigandi <gbrigand@gmail.com>"]
 license = "MIT"

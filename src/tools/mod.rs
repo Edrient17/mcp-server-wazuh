@@ -31,6 +31,25 @@ pub trait ToolModule {
         Ok(CallToolResult::success(content))
     }
 
+    /// A result the caller can read as data, with prose alongside it.
+    ///
+    /// Tools here answered only in formatted text, which meant a client that
+    /// wanted a field had to parse sentences. The RCA orchestrator needed an
+    /// agent id to chain two calls and was reading it out of `Agent ID:` lines;
+    /// worse, its evidence layer truncates long text, so a process list came
+    /// back as the first few kilobytes of kernel threads with the services cut
+    /// off the end.
+    ///
+    /// `content` is kept so clients that only render text still work.
+    fn structured_result(
+        value: serde_json::Value,
+        summary: String,
+    ) -> Result<CallToolResult, McpError> {
+        let mut result = CallToolResult::structured(value);
+        result.content = vec![Content::text(summary)];
+        Ok(result)
+    }
+
     fn error_result(message: String) -> Result<CallToolResult, McpError> {
         Ok(CallToolResult::error(vec![Content::text(message)]))
     }

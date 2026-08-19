@@ -11,7 +11,7 @@ use rmcp::model::{CallToolResult, Content};
 use rmcp::ErrorData as McpError;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use wazuh_client::{AgentsClient, Port as WazuhPort, VulnerabilityClient};
+use wazuh_client::{AgentsClient, VulnerabilityClient};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct GetAgentsParams {
@@ -173,131 +173,47 @@ impl AgentTools {
                 }
 
                 let num_agents = agents.len();
-                let mcp_content_items: Vec<Content> = agents
-                    .into_iter()
+                let records: Vec<serde_json::Value> = agents
+                    .iter()
                     .map(|agent| {
-                        let status_indicator = match agent.status.to_lowercase().as_str() {
-                            "active" => "🟢 ACTIVE",
-                            "disconnected" => "🔴 DISCONNECTED",
-                            "pending" => "🟡 PENDING",
-                            "never_connected" => "⚪ NEVER CONNECTED",
-                            _ => &agent.status,
-                        };
-
-                        let ip_info = if let Some(ip) = &agent.ip {
-                            format!("\nIP: {}", ip)
-                        } else {
-                            String::new()
-                        };
-
-                        let register_ip_info = if let Some(register_ip) = &agent.register_ip {
-                            if agent.ip.as_ref() != Some(register_ip) {
-                                format!("\nRegistered IP: {}", register_ip)
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            String::new()
-                        };
-
-                        let os_info = if let Some(os) = &agent.os {
-                            let mut os_parts = Vec::new();
-                            if let Some(name) = &os.name {
-                                os_parts.push(name.clone());
-                            }
-                            if let Some(version) = &os.version {
-                                os_parts.push(version.clone());
-                            }
-                            if let Some(arch) = &os.arch {
-                                os_parts.push(format!("({})", arch));
-                            }
-                            if !os_parts.is_empty() {
-                                format!("\nOS: {}", os_parts.join(" "))
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            String::new()
-                        };
-
-                        let version_info = if let Some(version) = &agent.version {
-                            format!("\nAgent Version: {}", version)
-                        } else {
-                            String::new()
-                        };
-
-                        let group_info = if let Some(groups) = &agent.group {
-                            if !groups.is_empty() {
-                                format!("\nGroups: {}", groups.join(", "))
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            String::new()
-                        };
-
-                        let last_keep_alive_info =
-                            if let Some(last_keep_alive) = &agent.last_keep_alive {
-                                format!("\nLast Keep Alive: {}", last_keep_alive)
-                            } else {
-                                String::new()
-                            };
-
-                        let date_add_info = if let Some(date_add) = &agent.date_add {
-                            format!("\nRegistered: {}", date_add)
-                        } else {
-                            String::new()
-                        };
-
-                        let node_info = if let Some(node_name) = &agent.node_name {
-                            format!("\nNode: {}", node_name)
-                        } else {
-                            String::new()
-                        };
-
-                        let config_status_info =
-                            if let Some(config_status) = &agent.group_config_status {
-                                let config_indicator = match config_status.to_lowercase().as_str() {
-                                    "synced" => "✅ SYNCED",
-                                    "not synced" => "❌ NOT SYNCED",
-                                    _ => config_status,
-                                };
-                                format!("\nConfig Status: {}", config_indicator)
-                            } else {
-                                String::new()
-                            };
-
-                        let agent_id_display = if agent.id == "000" {
-                            format!("{} (Wazuh Manager)", agent.id)
-                        } else {
-                            agent.id.clone()
-                        };
-
-                        let formatted_text = format!(
-                            "Agent ID: {}\nName: {}\nStatus: {}{}{}{}{}{}{}{}{}{}",
-                            agent_id_display,
-                            agent.name,
-                            status_indicator,
-                            ip_info,
-                            register_ip_info,
-                            os_info,
-                            version_info,
-                            group_info,
-                            last_keep_alive_info,
-                            date_add_info,
-                            node_info,
-                            config_status_info
-                        );
-                        Content::text(formatted_text)
+                        let os = agent.os.as_ref();
+                        serde_json::json!({
+                            "id": agent.id,
+                            "name": agent.name,
+                            "status": agent.status,
+                            "ip": agent.ip,
+                            "register_ip": agent.register_ip,
+                            "os_name": os.and_then(|value| value.name.clone()),
+                            "os_version": os.and_then(|value| value.version.clone()),
+                            "os_arch": os.and_then(|value| value.arch.clone()),
+                            "version": agent.version,
+                            "group": agent.group,
+                            "last_keep_alive": agent.last_keep_alive,
+                            "registered": agent.date_add,
+                            "node": agent.node_name,
+                            "config_status": agent.group_config_status,
+                            // 000 is the manager reporting on itself, not a
+                            // monitored host, and callers usually want to skip it.
+                            "is_manager": agent.id == "000",
+                        })
                     })
                     .collect();
 
-                tracing::info!(
-                    "Successfully processed {} agents into {} MCP content items",
+                tracing::info!("Successfully processed {} agents", num_agents);
+
+                let summary = format!(
+                    "{} agent(s): {}.",
                     num_agents,
-                    mcp_content_items.len()
+                    agents
+                        .iter()
+                        .map(|agent| format!("{} ({})", agent.name, agent.id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 );
-                Self::success_result(mcp_content_items)
+                Self::structured_result(
+                    serde_json::json!({ "agents": records, "returned": num_agents }),
+                    summary,
+                )
             }
             Err(e) => {
                 let err_msg = Self::format_error("agents", "retrieving agents", &e);
@@ -349,63 +265,57 @@ impl AgentTools {
                 }
 
                 let num_processes = processes.len();
-                let mcp_content_items: Vec<Content> = processes
-                    .into_iter()
+                let records: Vec<serde_json::Value> = processes
+                    .iter()
                     .map(|process| {
-                        let mut details = vec![
-                            format!("PID: {}", process.pid),
-                            format!("Name: {}", process.name),
-                        ];
-
-                        if let Some(state) = &process.state {
-                            details.push(format!("State: {}", state));
-                        }
-                        if let Some(ppid) = &process.ppid {
-                            details.push(format!("PPID: {}", ppid));
-                        }
-                        if let Some(euser) = &process.euser {
-                            details.push(format!("User: {}", euser));
-                        }
-                        if let Some(cmd) = &process.cmd {
-                            details.push(format!("Command: {}", cmd));
-                        }
-                        if let Some(start_time_str) = &process.start_time {
-                            if let Ok(start_time_unix) = start_time_str.parse::<i64>() {
-                                // Assuming start_time is a Unix timestamp in seconds
-                                use chrono::DateTime;
-                                if let Some(dt) = DateTime::from_timestamp(start_time_unix, 0) {
-                                    details.push(format!(
-                                        "Start Time: {}",
-                                        dt.format("%Y-%m-%d %H:%M:%S UTC")
-                                    ));
-                                } else {
-                                    details.push(format!("Start Time: {} (raw)", start_time_str));
-                                }
-                            } else {
-                                // If it's not a simple number, print as is
-                                details.push(format!("Start Time: {}", start_time_str));
-                            }
-                        }
-                        if let Some(resident_mem) = process.resident {
-                            details.push(format!("Memory (Resident): {} KB", resident_mem / 1024));
-                            // Assuming resident is in bytes
-                        }
-                        if let Some(vm_size) = process.vm_size {
-                            details.push(format!("Memory (VM Size): {} KB", vm_size / 1024));
-                            // Assuming vm_size is in bytes
-                        }
-
-                        Content::text(details.join("\n"))
+                        serde_json::json!({
+                            "pid": process.pid,
+                            "name": process.name,
+                            "state": process.state,
+                            "ppid": process.ppid,
+                            "user": process.euser,
+                            "command": process.cmd,
+                            "start_time": process.start_time,
+                            // Reported in bytes; kilobytes is what a reader wants.
+                            "resident_kb": process.resident.map(|value| value / 1024),
+                            "vm_size_kb": process.vm_size.map(|value| value / 1024),
+                            // A kernel thread is a child of kthreadd (PID 2) and
+                            // holds no resident memory. Callers asking what a host
+                            // runs mean the services, and on a quiet machine the
+                            // kernel threads outnumber them several times over.
+                            "kernel_thread": process.ppid.as_deref() == Some("2")
+                                && process.resident.unwrap_or(0) == 0,
+                        })
                     })
                     .collect();
 
                 tracing::info!(
-                    "Successfully processed {} processes for agent {} into {} MCP content items",
+                    "Successfully processed {} processes for agent {}",
+                    num_processes,
+                    agent_id
+                );
+
+                let summary = format!(
+                    "{} process(es) on agent {}{}.",
                     num_processes,
                     agent_id,
-                    mcp_content_items.len()
+                    if num_processes as u32 >= limit {
+                        " (the row limit was reached, so this is a partial list)"
+                    } else {
+                        ""
+                    }
                 );
-                Self::success_result(mcp_content_items)
+                Self::structured_result(
+                    serde_json::json!({
+                        "agent_id": agent_id,
+                        "processes": records,
+                        "returned": num_processes,
+                        "limit": limit,
+                        // The count is a floor when this is true.
+                        "partial": num_processes as u32 >= limit,
+                    }),
+                    summary,
+                )
             }
             Err(e) => match e {
                 wazuh_client::WazuhApiError::HttpError {
@@ -501,53 +411,55 @@ impl AgentTools {
                 }
 
                 let num_ports = ports.len();
-                let mcp_content_items: Vec<Content> = ports
-                    .into_iter()
-                    .map(|port: WazuhPort| {
-                        // Explicitly type port
-                        let mut details = vec![
-                            format!("Protocol: {}", port.protocol),
-                            format!(
-                                "Local: {}:{}",
-                                port.local.ip.clone().unwrap_or("N/A".to_string()),
-                                port.local.port
+                let records: Vec<serde_json::Value> = ports
+                    .iter()
+                    .map(|port| {
+                        let local_ip = port.local.ip.clone();
+                        serde_json::json!({
+                            "protocol": port.protocol,
+                            "local_ip": local_ip,
+                            "local_port": port.local.port,
+                            "remote_ip": port.remote.as_ref().and_then(|r| r.ip.clone()),
+                            "remote_port": port.remote.as_ref().map(|r| r.port),
+                            "state": port.state,
+                            "process": port.process,
+                            "pid": port.pid,
+                            "inode": port.inode,
+                            // Bound to every interface rather than loopback. The
+                            // difference is the whole question when a reader asks
+                            // what this host exposes.
+                            "externally_bound": matches!(
+                                port.local.ip.as_deref(),
+                                Some("0.0.0.0") | Some("::") | Some("*")
                             ),
-                        ];
-
-                        if let Some(remote) = &port.remote {
-                            details.push(format!(
-                                "Remote: {}:{}",
-                                remote.ip.clone().unwrap_or("N/A".to_string()),
-                                remote.port
-                            ));
-                        }
-                        if let Some(state) = &port.state {
-                            details.push(format!("State: {}", state));
-                        }
-                        if let Some(process_name) = &port.process {
-                            // process field in WazuhPort is Option<String>
-                            details.push(format!("Process Name: {}", process_name));
-                        }
-                        if let Some(pid) = port.pid {
-                            // pid field in WazuhPort is Option<u32>
-                            details.push(format!("PID: {}", pid));
-                        }
-                        if let Some(inode) = port.inode {
-                            details.push(format!("Inode: {}", inode));
-                        }
-                        if let Some(tx_queue) = port.tx_queue {
-                            details.push(format!("TX Queue: {}", tx_queue));
-                        }
-                        if let Some(rx_queue) = port.rx_queue {
-                            details.push(format!("RX Queue: {}", rx_queue));
-                        }
-
-                        Content::text(details.join("\n"))
+                        })
                     })
                     .collect();
 
-                tracing::info!("Successfully processed {} network ports for agent {} into {} MCP content items", num_ports, agent_id, mcp_content_items.len());
-                Self::success_result(mcp_content_items)
+                tracing::info!("Successfully processed {} ports", num_ports);
+
+                let summary = format!(
+                    "{} {} port(s) in state {} on agent {}{}.",
+                    num_ports,
+                    params.protocol.as_str(),
+                    params.state.as_str(),
+                    agent_id,
+                    if num_ports as u32 >= limit {
+                        " (the row limit was reached, so this is a partial list)"
+                    } else {
+                        ""
+                    }
+                );
+                Self::structured_result(
+                    serde_json::json!({
+                        "agent_id": agent_id,
+                        "ports": records,
+                        "returned": num_ports,
+                        "limit": limit,
+                        "partial": num_ports as u32 >= limit,
+                    }),
+                    summary,
+                )
             }
             Err(e) => match e {
                 wazuh_client::WazuhApiError::HttpError {
