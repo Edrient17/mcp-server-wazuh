@@ -1,0 +1,28 @@
+# The build that produces the deployed binary.
+#
+# bullseye carries glibc 2.31; the target host is Ubuntu 22.04 on 2.35, and a
+# binary linked against the older one runs on the newer. Building on bookworm
+# (2.36) would produce something the target cannot load. This constraint used to
+# live only on the build host, which made the one instruction that decides
+# whether the binary starts the least reproducible thing in the project.
+#
+#   docker build --build-arg GIT_SHA=$(git rev-parse --short HEAD) \
+#     -f Dockerfile.build -t wazuh-mcp-build:local .
+#
+FROM rust:1.86-slim-bullseye AS builder
+WORKDIR /src
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      pkg-config libssl-dev build-essential perl make ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY . .
+
+# Stamped into the version the server reports, so a deployed binary can say
+# which commit it is. Without it, identifying a build meant probing its
+# behaviour until something differed.
+ARG GIT_SHA=unknown
+ENV WAZUH_MCP_GIT_SHA=$GIT_SHA
+
+# The repo Dockerfile omits this feature, so its image can only speak stdio.
+RUN cargo build --release --features http

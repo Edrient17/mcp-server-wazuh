@@ -275,7 +275,17 @@ impl ServerHandler for WazuhToolsServer {
             protocol_version: ProtocolVersion::V_2025_06_18,
             server_info: Implementation {
                 name: env!("CARGO_PKG_NAME").to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
+                // The crate version alone could not say which build was
+                // running. This deployment ships a bare binary -- no git tree
+                // beside it, no package manager -- so answering "which commit
+                // is live?" meant probing behaviour until something differed,
+                // which is how a stale port enum went unnoticed. The build
+                // stamps the commit in; option_env keeps a plain `cargo build`
+                // working without it.
+                version: match option_env!("WAZUH_MCP_GIT_SHA") {
+                    Some(sha) => format!("{} ({})", env!("CARGO_PKG_VERSION"), sha),
+                    None => env!("CARGO_PKG_VERSION").to_string(),
+                },
                 ..Default::default()
             },
             instructions: Some(
