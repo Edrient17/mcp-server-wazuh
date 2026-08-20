@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The only workflow here fired on version tags, so cargo ran on a release and
+  # nowhere else. The changes this fork carries -- structured tool output, the
+  # git sha stamped into the version -- reached the deployed binary without
+  # anything having compiled them on push.
+  build:
+    name: build on the pinned toolchain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # 1.86 is not a preference, it is the constraint. The deployed binary is
+      # built on bullseye for its glibc 2.31 and that image carries this
+      # toolchain. Building on stable would pass here and prove nothing about
+      # the binary that ships, which is how a dependency raising its MSRV to
+      # 1.88 broke the real build once -- Cargo.toml's rust-version and
+      # resolver = "3" were the fix, and this is what holds them.
+      - uses: dtolnay/rust-toolchain@1.86
+
+      - uses: Swatinem/rust-cache@v2
+
+      # --locked so the versions in Cargo.lock are what gets built, rather than
+      # whatever is newest. The lock file is tracked for the same reason the
+      # toolchain is pinned.
+      #
+      # No test step. Every test in this repository is an integration test that
+      # starts the HTTP server and talks to it, and without a Wazuh behind it
+      # they time out -- verified on the pinned toolchain, five failures in
+      # sixty seconds. `--lib` runs instead, and finds nothing: there are no
+      # unit tests. A step that is either red for the wrong reason or vacuously
+      # green teaches people to stop reading CI, so this builds and says so.
+      - name: Build with the transport the deployment uses
+        run: cargo build --locked --release --features http
