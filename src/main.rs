@@ -44,6 +44,7 @@
 
 use clap::Parser;
 use dotenv::dotenv;
+use serde_json::json;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, Implementation, ProtocolVersion, ServerCapabilities, ServerInfo},
@@ -215,9 +216,34 @@ impl WazuhToolsServer {
             rule_tools,
             stats_tools,
             vulnerability_tools,
-            tool_router: Self::tool_router(),
+            tool_router: declare_temporal_scope(Self::tool_router()),
         })
     }
+}
+
+/// Tools whose answer is only true at the moment it is asked.
+///
+/// Neither takes a time parameter, and neither can be narrowed to one. Asked
+/// what was running on a host yesterday, the process tool returns what is
+/// running now -- a well-formed list that is indistinguishable from a correct
+/// answer by inspection. A client that means to prove something about the past
+/// has to be told, and nothing in the input schema says it.
+const CURRENT_ONLY: [&str; 2] = ["get_wazuh_agent_processes", "get_wazuh_agent_ports"];
+
+/// Say so in `_meta`, where a client can read it without knowing these names.
+///
+/// The `#[tool]` macro takes a name, a description, a schema and annotations,
+/// and none of those has anywhere to put this. The router's routes are public,
+/// so the fact is stamped on after the macro has built them.
+fn declare_temporal_scope(mut router: ToolRouter<WazuhToolsServer>) -> ToolRouter<WazuhToolsServer> {
+    for name in CURRENT_ONLY {
+        if let Some(route) = router.map.get_mut(name) {
+            let mut meta = route.attr.meta.clone().unwrap_or_default();
+            meta.insert("temporal_scope".to_string(), json!("current_only"));
+            route.attr.meta = Some(meta);
+        }
+    }
+    router
 }
 
 #[tool_router]
